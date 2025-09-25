@@ -20,6 +20,102 @@ SELECTED_PG=""
 PG_HOST=""
 PG_PORT=""
 PG_USER=""
+MASTER_KEY_FILE="$BACKUP_DIR/.master_key"
+
+# Password encryption/decryption functions
+generate_master_key() {
+    if [ ! -f "$MASTER_KEY_FILE" ]; then
+        echo -e "${CYAN}Generating master encryption key...${NC}"
+        # Generate a random 32-byte key and encode it in base64
+        openssl rand -base64 32 > "$MASTER_KEY_FILE"
+        chmod 600 "$MASTER_KEY_FILE"
+        echo -e "${GREEN}✓ Master key generated successfully${NC}"
+    fi
+}
+
+get_master_key() {
+    if [ ! -f "$MASTER_KEY_FILE" ]; then
+        echo -e "${RED}Master key not found! Please run backup first to generate it.${NC}"
+        return 1
+    fi
+    cat "$MASTER_KEY_FILE"
+}
+
+encrypt_password() {
+    local password="$1"
+    local encrypted=$(echo -n "$password" | openssl enc -aes-256-cbc -base64 -pass file:"$MASTER_KEY_FILE" 2>/dev/null)
+    echo "$encrypted"
+}
+
+decrypt_password() {
+    local encrypted_password="$1"
+    local decrypted=$(echo "$encrypted_password" | openssl enc -aes-256-cbc -base64 -d -pass file:"$MASTER_KEY_FILE" 2>/dev/null)
+    echo "$decrypted"
+}
+
+# Function to backup user passwords
+backup_user_passwords() {
+    local db_name="$1"
+    local password_file="$2"
+    
+    echo -e "${CYAN}Backing up user passwords (encrypted)...${NC}"
+    
+    # Get all users and their passwords (requires superuser privileges)
+    local query="SELECT rolname, rolpassword FROM pg_authid WHERE rolpassword IS NOT NULL AND rolname NOT IN ('postgres');"
+    
+    echo "-- Encrypted User Passwords" > "$password_file"
+    echo "-- WARNING: Keep this file secure!" >> "$password_file"
+    echo "-- Database: $db_name" >> "$password_file"
+    echo "-- Timestamp: $(date)" >> "$password_file"
+    echo "" >> "$password_file"
+    
+    # Backup passwords for non-system users
+    PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -t -A -F"|" -c "$query" 2>/dev/null | while IFS='|' read -r username password_hash; do
+        if [ ! -z "$username" ] && [ ! -z "$password_hash" ]; then
+            # Encrypt the password hash
+            encrypted_hash=$(encrypt_password "$password_hash")
+            echo "INSERT INTO pg_authid (rolname, rolpassword) VALUES ('$username', '$encrypted_hash') ON CONFLICT (rolname) DO UPDATE SET rolpassword = EXCLUDED.rolpassword;" >> "$password_file"
+        fi
+    done
+    
+    echo "" >> "$password_file"
+    echo "-- End of encrypted passwords" >> "$password_file"
+}
+
+# Function to restore user passwords
+restore_user_passwords() {
+    local password_file="$1"
+    
+    if [ ! -f "$password_file" ]; then
+        echo -e "${YELLOW}No password file found, skipping password restoration${NC}"
+        return 0
+    fi
+    
+    echo -e "${CYAN}Restoring user passwords...${NC}"
+    
+    # Read and decrypt passwords
+    while IFS='' read -r line; do
+        if [[ "$line" =~ "INSERT INTO pg_authid" ]]; then
+            # Extract username and encrypted hash from the INSERT statement
+            username=$(echo "$line" | sed "s/.*VALUES ('\([^']*\)'.*/\1/")
+            encrypted_hash=$(echo "$line" | sed "s/.*, '\([^']*\)'.*/\1/")
+            
+            # Decrypt the password hash
+            decrypted_hash=$(decrypt_password "$encrypted_hash")
+            
+            if [ ! -z "$decrypted_hash" ]; then
+                echo "Restoring password hash for user: $username"
+                # Directly update the password hash in pg_authid
+                PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -c "UPDATE pg_authid SET rolpassword = '$decrypted_hash' WHERE rolname = '$username';" 2>/dev/null
+                if [ $? -eq 0 ]; then
+                    echo -e "${GREEN}✓ Password restored for user: $username${NC}"
+                else
+                    echo -e "${YELLOW}⚠ Failed to restore password for user: $username${NC}"
+                fi
+            fi
+        fi
+    done < "$password_file"
+}
 
 # Check for required tools
 check_requirements() {
@@ -38,6 +134,11 @@ check_requirements() {
     # Check for pg_dumpall
     if ! command -v pg_dumpall &> /dev/null; then
         missing_tools+=("pg_dumpall")
+    fi
+    
+    # Check for openssl
+    if ! command -v openssl &> /dev/null; then
+        missing_tools+=("openssl (for password encryption)")
     fi
     
     if [ ${#missing_tools[@]} -gt 0 ]; then
@@ -210,8 +311,8 @@ show_main_menu() {
     echo -e "${GREEN}Connected to: $PG_HOST:$PG_PORT as $PG_USER${NC}\n"
 
     echo -e "${BLUE}Options:${NC}"
-    echo "1) Backup DB"
-    echo "2) Restore DB"
+    echo "1) Backup DB (Choose: Migrate or Content)"
+    echo "2) Restore DB (Choose: Migrate or Content)"
     echo "3) Connect DB"
     echo "4) Remove DB"
     echo "5) Change PostgreSQL Connection"
@@ -229,8 +330,8 @@ show_main_menu() {
     fi
 
     case $option in
-        1) backup_database ;;
-        2) restore_database ;;
+        1) backup_type_selection ;;
+        2) restore_type_selection ;;
         3) connect_database ;;
         4) remove_database ;;
         5) detect_postgres && show_main_menu ;;
@@ -250,7 +351,36 @@ list_databases_with_owners() {
     PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -t -A -F"|" -c "$query" 2>/dev/null
 }
 
-# Backup database function
+# Backup type selection function
+backup_type_selection() {
+    clear
+    echo -e "${MAGENTA}=== Backup Type Selection ===${NC}\n"
+    
+    echo -e "${BLUE}Choose backup type:${NC}"
+    echo "1) 🔄 Migrate (Complete backup with users, passwords, and data)"
+    echo "2) 📊 Content (Data-only backup - no structure or users)"
+    echo "0) Back to main menu"
+    
+    echo -n -e "\n${CYAN}Select backup type: ${NC}"
+    read choice
+    
+    # Validate input
+    if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Invalid input! Please enter a number.${NC}"
+        sleep 2
+        backup_type_selection
+        return
+    fi
+    
+    case $choice in
+        1) backup_database ;;
+        2) backup_database_content ;;
+        0) show_main_menu ;;
+        *) echo -e "${RED}Invalid option! Please select 0-2.${NC}"; sleep 2; backup_type_selection ;;
+    esac
+}
+
+# Backup database function (Complete Migration)
 backup_database() {
     clear
     echo -e "${MAGENTA}=== Backup Database ===${NC}\n"
@@ -306,6 +436,7 @@ backup_database() {
         timestamp=$(date +"%Y%m%d_%H%M%S")
         backup_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}.sql"
         metadata_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}.meta"
+        password_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}_passwords.sql"
 
         # Save metadata
         echo "DATABASE=$db_name" > "$metadata_file"
@@ -313,10 +444,16 @@ backup_database() {
         echo "TIMESTAMP=$timestamp" >> "$metadata_file"
         echo "HOST=$PG_HOST" >> "$metadata_file"
         echo "PORT=$PG_PORT" >> "$metadata_file"
+        
+        # Generate master key if not exists
+        generate_master_key
 
         # Perform full backup with all privileges, schemas, and data
         echo -e "${CYAN}Creating comprehensive backup with permissions...${NC}"
 
+        # Backup user passwords (encrypted)
+        backup_user_passwords "$db_name" "$password_file"
+        
         # Backup globals (roles and their privileges) - only non-system roles
         globals_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}_globals.sql"
         PGPASSWORD="${PGPASSWORD:-}" pg_dumpall -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" \
@@ -426,8 +563,14 @@ backup_database() {
 
         if [ -f "$combined_file" ]; then
             echo -e "${GREEN}✓ Backup completed successfully!${NC}"
-            echo -e "${GREEN}  File: $combined_file${NC}"
-            echo -e "${GREEN}  Size: $(du -h "$combined_file" | cut -f1)${NC}"
+            echo -e "${GREEN}  Database file: $combined_file${NC}"
+            echo -e "${GREEN}  Password file: $password_file${NC}"
+            echo -e "${GREEN}  Database size: $(du -h "$combined_file" | cut -f1)${NC}"
+            if [ -f "$password_file" ]; then
+                echo -e "${GREEN}  Password file size: $(du -h "$password_file" | cut -f1)${NC}"
+            fi
+            echo -e "${CYAN}  Master key: $MASTER_KEY_FILE${NC}"
+            echo -e "${YELLOW}  ⚠️  Keep master key and password files secure!${NC}"
         else
             echo -e "${RED}✗ Backup failed!${NC}"
         fi
@@ -439,7 +582,139 @@ backup_database() {
     show_main_menu
 }
 
-# Restore database function
+# Content-only backup function
+backup_database_content() {
+    clear
+    echo -e "${MAGENTA}=== Content-Only Backup ===${NC}\n"
+
+    echo -e "${CYAN}Fetching databases and their owners...${NC}\n"
+
+    # List databases
+    databases=()
+    owners=()
+    count=1
+
+    while IFS='|' read -r db owner; do
+        if [ ! -z "$db" ]; then
+            databases+=("$db")
+            owners+=("$owner")
+            echo "$count) Database: $db | Owner: $owner"
+            ((count++))
+        fi
+    done < <(list_databases_with_owners)
+
+    if [ ${#databases[@]} -eq 0 ]; then
+        echo -e "${RED}No databases found!${NC}"
+        read -p "Press Enter to continue..."
+        show_main_menu
+        return
+    fi
+
+    echo "0) Back to main menu"
+
+    echo -n -e "\n${CYAN}Select database to backup content: ${NC}"
+    read choice
+
+    # Validate input
+    if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Invalid input! Please enter a number.${NC}"
+        sleep 2
+        backup_database_content
+        return
+    fi
+
+    if [ "$choice" == "0" ]; then
+        show_main_menu
+        return
+    fi
+
+    if [ "$choice" -gt 0 ] && [ "$choice" -le ${#databases[@]} ]; then
+        db_name="${databases[$((choice-1))]}"
+        db_owner="${owners[$((choice-1))]}"
+
+        echo -e "\n${YELLOW}Backing up content from database: $db_name (Owner: $db_owner)${NC}"
+
+        # Create timestamp for backup file
+        timestamp=$(date +"%Y%m%d_%H%M%S")
+        content_backup_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}_CONTENT.sql"
+        metadata_file="$BACKUP_DIR/${db_name}_${db_owner}_${timestamp}_CONTENT.meta"
+
+        # Save metadata
+        echo "DATABASE=$db_name" > "$metadata_file"
+        echo "OWNER=$db_owner" >> "$metadata_file"
+        echo "TIMESTAMP=$timestamp" >> "$metadata_file"
+        echo "HOST=$PG_HOST" >> "$metadata_file"
+        echo "PORT=$PG_PORT" >> "$metadata_file"
+        echo "BACKUP_TYPE=CONTENT_ONLY" >> "$metadata_file"
+
+        # Perform content-only backup
+        echo -e "${CYAN}Creating content-only backup (data only)...${NC}"
+
+        # Create content backup file with header
+        echo "-- PostgreSQL Content-Only Backup" > "$content_backup_file"
+        echo "-- Database: $db_name" >> "$content_backup_file"
+        echo "-- Owner: $db_owner" >> "$content_backup_file"
+        echo "-- Timestamp: $timestamp" >> "$content_backup_file"
+        echo "-- Note: This backup contains ONLY data (INSERT statements)" >> "$content_backup_file"
+        echo "-- Database structure must exist before restore" >> "$content_backup_file"
+        echo "" >> "$content_backup_file"
+
+        # Backup only the data using pg_dump with --data-only
+        PGPASSWORD="${PGPASSWORD:-}" pg_dump -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" \
+            -d "$db_name" \
+            --data-only \
+            --inserts \
+            --column-inserts \
+            --exclude-schema='information_schema' \
+            --exclude-schema='pg_catalog' \
+            >> "$content_backup_file" 2>/dev/null
+
+        if [ -f "$content_backup_file" ]; then
+            echo -e "${GREEN}✓ Content backup completed successfully!${NC}"
+            echo -e "${GREEN}  File: $content_backup_file${NC}"
+            echo -e "${GREEN}  Size: $(du -h "$content_backup_file" | cut -f1)${NC}"
+            echo -e "${CYAN}  Note: This backup contains only data, no structure or users${NC}"
+        else
+            echo -e "${RED}✗ Content backup failed!${NC}"
+        fi
+    else
+        echo -e "${RED}Invalid selection!${NC}"
+    fi
+
+    read -p "Press Enter to continue..."
+    show_main_menu
+}
+
+# Restore type selection function
+restore_type_selection() {
+    clear
+    echo -e "${MAGENTA}=== Restore Type Selection ===${NC}\n"
+    
+    echo -e "${BLUE}Choose restore type:${NC}"
+    echo "1) 🔄 Migrate (Complete restore with users, passwords, and data)"
+    echo "2) 📊 Content (Data-only restore - requires existing database structure)"
+    echo "0) Back to main menu"
+    
+    echo -n -e "\n${CYAN}Select restore type: ${NC}"
+    read choice
+    
+    # Validate input
+    if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Invalid input! Please enter a number.${NC}"
+        sleep 2
+        restore_type_selection
+        return
+    fi
+    
+    case $choice in
+        1) restore_database ;;
+        2) restore_database_content ;;
+        0) show_main_menu ;;
+        *) echo -e "${RED}Invalid option! Please select 0-2.${NC}"; sleep 2; restore_type_selection ;;
+    esac
+}
+
+# Restore database function (Complete Migration)
 restore_database() {
     clear
     echo -e "${MAGENTA}=== Restore Database ===${NC}\n"
@@ -458,8 +733,15 @@ restore_database() {
 
             # Extract info from filename
             IFS='_' read -r db owner date time rest <<< "$filename"
+            
+            # Check if password file exists
+            password_file="$BACKUP_DIR/${db}_${owner}_${date}_${time}_passwords.sql"
+            password_status=""
+            if [ -f "$password_file" ]; then
+                password_status=" (with encrypted passwords)"
+            fi
 
-            echo "$count) $db (Owner: $owner)"
+            echo "$count) $db (Owner: $owner)$password_status"
             echo "   Date: $date $time | Size: $size"
             ((count++))
         fi
@@ -492,8 +774,16 @@ restore_database() {
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#backups[@]} ]; then
         backup_file="${backups[$((choice-1))]}"
+        
+        # Extract database info for password file
+        filename=$(basename "$backup_file")
+        IFS='_' read -r db owner date time rest <<< "$filename"
+        password_file="$BACKUP_DIR/${db}_${owner}_${date}_${time}_passwords.sql"
 
         echo -e "\n${YELLOW}Selected: $(basename "$backup_file")${NC}"
+        if [ -f "$password_file" ]; then
+            echo -e "${CYAN}Password file found: $(basename "$password_file")${NC}"
+        fi
         echo -e "${RED}WARNING: This will restore the entire database and may overwrite existing data!${NC}"
         echo -n -e "${CYAN}Are you sure? (yes/no): ${NC}"
         read confirm
@@ -508,12 +798,118 @@ restore_database() {
 
             if [ ${PIPESTATUS[0]} -eq 0 ]; then
                 echo -e "\n${GREEN}✓ Database restored successfully!${NC}"
+                
+                # Restore passwords if password file exists
+                if [ -f "$password_file" ]; then
+                    echo -e "\n${CYAN}Restoring encrypted passwords...${NC}"
+                    restore_user_passwords "$password_file"
+                else
+                    echo -e "${YELLOW}No password file found, passwords will need to be set manually${NC}"
+                fi
             else
                 echo -e "\n${RED}✗ Restore completed with some errors.${NC}"
                 echo -e "${YELLOW}Note: Some warnings are normal if roles already exist.${NC}"
             fi
         else
             echo -e "${YELLOW}Restore cancelled.${NC}"
+        fi
+    else
+        echo -e "${RED}Invalid selection!${NC}"
+    fi
+
+    read -p "Press Enter to continue..."
+    show_main_menu
+}
+
+# Content-only restore function
+restore_database_content() {
+    clear
+    echo -e "${MAGENTA}=== Content-Only Restore ===${NC}\n"
+
+    # List content backup files
+    backups=()
+    count=1
+
+    echo -e "${CYAN}Available content backup files:${NC}\n"
+
+    for file in "$BACKUP_DIR"/*_CONTENT.sql; do
+        if [ -f "$file" ]; then
+            filename=$(basename "$file")
+            size=$(du -h "$file" | cut -f1)
+            backups+=("$file")
+
+            # Extract info from filename
+            IFS='_' read -r db owner date time rest <<< "$filename"
+
+            echo "$count) $db (Owner: $owner) - CONTENT ONLY"
+            echo "   Date: $date $time | Size: $size"
+            ((count++))
+        fi
+    done
+
+    if [ ${#backups[@]} -eq 0 ]; then
+        echo -e "${RED}No content backup files found in $BACKUP_DIR${NC}"
+        read -p "Press Enter to continue..."
+        show_main_menu
+        return
+    fi
+
+    echo "0) Back to main menu"
+
+    echo -n -e "\n${CYAN}Select content backup to restore: ${NC}"
+    read choice
+
+    # Validate input
+    if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
+        echo -e "${RED}Invalid input! Please enter a number.${NC}"
+        sleep 2
+        restore_database_content
+        return
+    fi
+
+    if [ "$choice" == "0" ]; then
+        show_main_menu
+        return
+    fi
+
+    if [ "$choice" -gt 0 ] && [ "$choice" -le ${#backups[@]} ]; then
+        backup_file="${backups[$((choice-1))]}"
+        
+        # Extract database info
+        filename=$(basename "$backup_file")
+        IFS='_' read -r db owner date time rest <<< "$filename"
+
+        echo -e "\n${YELLOW}Selected: $(basename "$backup_file")${NC}"
+        echo -e "${CYAN}Target database: $db${NC}"
+        echo -e "${RED}WARNING: This will INSERT data into existing database structure!${NC}"
+        echo -e "${YELLOW}Make sure the target database structure exists before proceeding.${NC}"
+        echo -n -e "${CYAN}Are you sure? (yes/no): ${NC}"
+        read confirm
+
+        if [ "$confirm" == "yes" ]; then
+            echo -e "\n${CYAN}Restoring content to database: $db${NC}"
+
+            # Check if database exists
+            db_exists=$(PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -t -A -c "SELECT 1 FROM pg_database WHERE datname = '$db';" 2>/dev/null)
+            
+            if [ "$db_exists" != "1" ]; then
+                echo -e "${RED}✗ Database '$db' does not exist!${NC}"
+                echo -e "${YELLOW}Please create the database structure first or use Migrate restore instead.${NC}"
+            else
+                # Execute the content restore
+                PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" \
+                    -d "$db" -f "$backup_file" 2>&1 | \
+                    grep -v "NOTICE:" | grep -v "WARNING: no privileges"
+
+                if [ ${PIPESTATUS[0]} -eq 0 ]; then
+                    echo -e "\n${GREEN}✓ Content restored successfully to database: $db${NC}"
+                else
+                    echo -e "\n${RED}✗ Content restore completed with some errors.${NC}"
+                    echo -e "${YELLOW}Note: Some errors are normal if data already exists.${NC}"
+                fi
+            fi
+        else
+            echo -e "${YELLOW}Content restore cancelled.${NC}"
         fi
     else
         echo -e "${RED}Invalid selection!${NC}"
@@ -793,10 +1189,16 @@ main() {
         echo -e "${YELLOW}Warning: Not running as root. Backup path will be adjusted.${NC}"
         BACKUP_DIR="$HOME/.pgbkre"
         CONFIG_FILE="$BACKUP_DIR/.pg_config"
+        MASTER_KEY_FILE="$BACKUP_DIR/.master_key"
     fi
 
     # Create backup directory
     create_backup_dir
+    
+    # Ensure master key file has proper permissions
+    if [ -f "$MASTER_KEY_FILE" ]; then
+        chmod 600 "$MASTER_KEY_FILE"
+    fi
 
     # Check for saved connection
     if load_connection; then
