@@ -183,20 +183,50 @@ detect_postgres() {
                 fi
             fi
         done < <(pg_lsclusters)
-    else
-        # Check standard ports
-        for port in 5432 5433 5434; do
-            if netstat -tuln 2>/dev/null | grep -q ":$port "; then
-                pg_instances+=("PostgreSQL on port $port")
-            elif ss -tuln 2>/dev/null | grep -q ":$port "; then
-                pg_instances+=("PostgreSQL on port $port")
-            fi
-        done
     fi
+    
+    # Check standard ports using multiple methods
+    for port in 5432 5433 5434; do
+        port_found=false
+        
+        # Method 1: netstat
+        if netstat -tuln 2>/dev/null | grep -q ":$port "; then
+            pg_instances+=("PostgreSQL on port $port")
+            port_found=true
+        fi
+        
+        # Method 2: ss (if netstat didn't find it)
+        if [ "$port_found" = false ] && ss -tuln 2>/dev/null | grep -q ":$port "; then
+            pg_instances+=("PostgreSQL on port $port")
+            port_found=true
+        fi
+        
+        # Method 3: lsof (if available)
+        if [ "$port_found" = false ] && command -v lsof &> /dev/null; then
+            if lsof -i :$port 2>/dev/null | grep -q LISTEN; then
+                pg_instances+=("PostgreSQL on port $port")
+                port_found=true
+            fi
+        fi
+        
+        # Method 4: Check if PostgreSQL process is running
+        if [ "$port_found" = false ] && pgrep -f "postgres.*-D" >/dev/null 2>&1; then
+            # If we found postgres process but no port detection, assume default port
+            if [ "$port" = "5432" ]; then
+                pg_instances+=("PostgreSQL on port $port (detected via process)")
+            fi
+        fi
+    done
 
     # If no instances found, add manual option
     if [ ${#pg_instances[@]} -eq 0 ]; then
         echo -e "${YELLOW}No running PostgreSQL instances detected.${NC}"
+        echo -e "${CYAN}Debug info:${NC}"
+        echo -e "${CYAN}  - pg_lsclusters: $(command -v pg_lsclusters 2>/dev/null || echo 'not found')${NC}"
+        echo -e "${CYAN}  - netstat: $(command -v netstat 2>/dev/null || echo 'not found')${NC}"
+        echo -e "${CYAN}  - ss: $(command -v ss 2>/dev/null || echo 'not found')${NC}"
+        echo -e "${CYAN}  - lsof: $(command -v lsof 2>/dev/null || echo 'not found')${NC}"
+        echo -e "${CYAN}  - PostgreSQL process: $(pgrep -f 'postgres.*-D' 2>/dev/null || echo 'not found')${NC}"
         pg_instances+=("Manual PostgreSQL connection")
     fi
 
@@ -216,8 +246,7 @@ detect_postgres() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        detect_postgres
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
@@ -292,12 +321,23 @@ test_connection() {
         return 1
     fi
     
-    # Test connection
-    if PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -c '\q' 2>/dev/null; then
+    # Test connection with better error reporting
+    local connection_output
+    connection_output=$(PGPASSWORD="${PGPASSWORD:-}" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d postgres -c '\q' 2>&1)
+    local exit_code=$?
+    
+    if [ $exit_code -eq 0 ]; then
         echo -e "${GREEN}✓ Connection successful!${NC}"
         return 0
     else
         echo -e "${RED}✗ Connection failed!${NC}"
+        echo -e "${YELLOW}Error details:${NC}"
+        echo -e "${YELLOW}  $connection_output${NC}"
+        echo -e "${CYAN}Common solutions:${NC}"
+        echo -e "${CYAN}  1. Check if PostgreSQL is running: systemctl status postgresql${NC}"
+        echo -e "${CYAN}  2. Set password: export PGPASSWORD='your_password'${NC}"
+        echo -e "${CYAN}  3. Check host/port: $PG_HOST:$PG_PORT${NC}"
+        echo -e "${CYAN}  4. Verify user exists: $PG_USER${NC}"
         return 1
     fi
 }
@@ -325,8 +365,7 @@ show_main_menu() {
     if ! [[ "$option" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        show_main_menu
-        return
+        return 1
     fi
 
     case $option in
@@ -334,9 +373,9 @@ show_main_menu() {
         2) restore_type_selection ;;
         3) connect_database ;;
         4) remove_database ;;
-        5) detect_postgres && show_main_menu ;;
+        5) detect_postgres ;;
         0) echo -e "${YELLOW}Goodbye!${NC}"; exit 0 ;;
-        *) echo -e "${RED}Invalid option! Please select 0-5.${NC}"; sleep 2; show_main_menu ;;
+        *) echo -e "${RED}Invalid option! Please select 0-5.${NC}"; sleep 2; return 1 ;;
     esac
 }
 
@@ -368,8 +407,7 @@ backup_type_selection() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        backup_type_selection
-        return
+        return 1
     fi
     
     case $choice in
@@ -404,8 +442,7 @@ backup_database() {
     if [ ${#databases[@]} -eq 0 ]; then
         echo -e "${RED}No databases found!${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -417,13 +454,11 @@ backup_database() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        backup_database
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#databases[@]} ]; then
@@ -579,7 +614,6 @@ backup_database() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Content-only backup function
@@ -606,8 +640,7 @@ backup_database_content() {
     if [ ${#databases[@]} -eq 0 ]; then
         echo -e "${RED}No databases found!${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -619,13 +652,11 @@ backup_database_content() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        backup_database_content
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#databases[@]} ]; then
@@ -682,7 +713,6 @@ backup_database_content() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Restore type selection function
@@ -702,8 +732,7 @@ restore_type_selection() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        restore_type_selection
-        return
+        return 1
     fi
     
     case $choice in
@@ -750,8 +779,7 @@ restore_database() {
     if [ ${#backups[@]} -eq 0 ]; then
         echo -e "${RED}No backup files found in $BACKUP_DIR${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -763,13 +791,11 @@ restore_database() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        restore_database
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#backups[@]} ]; then
@@ -818,7 +844,6 @@ restore_database() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Content-only restore function
@@ -850,8 +875,7 @@ restore_database_content() {
     if [ ${#backups[@]} -eq 0 ]; then
         echo -e "${RED}No content backup files found in $BACKUP_DIR${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -863,13 +887,11 @@ restore_database_content() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        restore_database_content
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#backups[@]} ]; then
@@ -916,7 +938,6 @@ restore_database_content() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Connect to database function
@@ -943,8 +964,7 @@ connect_database() {
     if [ ${#databases[@]} -eq 0 ]; then
         echo -e "${RED}No databases found!${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -956,13 +976,11 @@ connect_database() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        connect_database
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#databases[@]} ]; then
@@ -979,7 +997,6 @@ connect_database() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Remove database function
@@ -1006,8 +1023,7 @@ remove_database() {
     if [ ${#databases[@]} -eq 0 ]; then
         echo -e "${RED}No databases found!${NC}"
         read -p "Press Enter to continue..."
-        show_main_menu
-        return
+        return 1
     fi
 
     echo "0) Back to main menu"
@@ -1019,13 +1035,11 @@ remove_database() {
     if ! [[ "$choice" =~ ^[0-9]+$ ]]; then
         echo -e "${RED}Invalid input! Please enter a number.${NC}"
         sleep 2
-        remove_database
-        return
+        return 1
     fi
 
     if [ "$choice" == "0" ]; then
-        show_main_menu
-        return
+        return 0
     fi
 
     if [ "$choice" -gt 0 ] && [ "$choice" -le ${#databases[@]} ]; then
@@ -1171,7 +1185,6 @@ remove_database() {
     fi
 
     read -p "Press Enter to continue..."
-    show_main_menu
 }
 
 # Main script execution
@@ -1232,8 +1245,13 @@ main() {
         read -p "Press Enter to continue..."
     fi
 
-    # Show main menu
-    show_main_menu
+    # Show main menu in a loop
+    while true; do
+        if ! show_main_menu; then
+            echo -e "${YELLOW}Returning to main menu...${NC}"
+            sleep 1
+        fi
+    done
 }
 
 # Run main function
