@@ -1,4 +1,4 @@
-# PostgreSQL Backup & Restore Manager (pg-managex)
+# PostgreSQL Backup & Restore Manager (PGManagex)
 
 A comprehensive bash script for managing PostgreSQL databases with advanced backup, restore, and user management capabilities.
 
@@ -27,8 +27,8 @@ A comprehensive bash script for managing PostgreSQL databases with advanced back
 
 ### 1. Clone the repository
 ```bash
-git clone https://github.com/0xamirreza/pg-managex.git
-cd pg-managex
+git clone https://github.com/0xamirreza/PGManagex.git
+cd PGManagex
 ```
 
 ### 2. Make the script executable
